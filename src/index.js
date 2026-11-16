@@ -15,25 +15,38 @@ import {
   LIMITS,
 } from "./core/cleanup.js";
 import {
+  postChatwork,
   polishWithClaude,
   polishWithWorkersAI,
   transcribeWithWhisper,
 } from "./adapters/ai.js";
+import { mergeDict } from "./core/weekly.js";
+import { loadAutoDict, recordUse, runWeekly, autoDictAction } from "./weekly.js";
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (url.pathname.startsWith("/api/")) {
-      return handleApi(request, env, url);
+      return handleApi(request, env, url, ctx);
     }
 
     // それ以外は public/ の静的ファイル（landing / app）
     return env.ASSETS.fetch(request);
   },
+
+  // 毎週の言葉の直し（wrangler.toml の crons。月曜 8:00 日本時間）
+  async scheduled(event, env, ctx) {
+    // 失敗した時だけは知らせる（黙って止まっているのに気づけないため）
+    ctx.waitUntil(
+      runWeekly(env, {}).catch((e) =>
+        postChatwork(env, `[info][title]⚠ Zuki Voice 言葉の直しが失敗[/title]${String((e && e.message) || e).slice(0, 80)}\nAIに「Zuki Voice 言葉の直し 失敗」と伝えてください[/info]`)
+      )
+    );
+  },
 };
 
-async function handleApi(request, env, url) {
+async function handleApi(request, env, url, ctx) {
   if (request.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders() });
   }
@@ -68,13 +81,32 @@ async function handleApi(request, env, url) {
     return json({ ok: false, error: "bad json" }, 400);
   }
 
-  if (url.pathname === "/api/transcribe") return apiTranscribe(env, body);
-  if (url.pathname === "/api/polish") return apiPolish(env, body);
+  // 毎週の見直しの下見・手動の実行、自動の辞書の出し入れ（合言葉つきの時だけ）
+  if (url.pathname === "/api/weekly") {
+    if (!env.APP_PASSWORD) return json({ ok: false, error: "forbidden" }, 403);
+    try {
+      return json({ ok: true, ...(await runWeekly(env, body || {})) });
+    } catch (e) {
+      return json({ ok: false, error: String((e && e.message) || e) }, 500);
+    }
+  }
+  if (url.pathname === "/api/autodict") {
+    if (!env.APP_PASSWORD) return json({ ok: false, error: "forbidden" }, 403);
+    return json({ ok: true, ...(await autoDictAction(env, body || {})) });
+  }
+
+  // 本人の辞書に、毎週の見直しで入れた自動の辞書を足す
+  if (body && typeof body === "object") body.dict = mergeDict(body.dict, await loadAutoDict(env));
+  const keep = (row) => {
+    if (!body.nolog && !body.debug && ctx) ctx.waitUntil(recordUse(env, row));
+  };
+  if (url.pathname === "/api/transcribe") return apiTranscribe(env, body, keep);
+  if (url.pathname === "/api/polish") return apiPolish(env, body, keep);
   return json({ ok: false, error: "not found" }, 404);
 }
 
 // ---- 文字起こし：音声(base64) → テキスト ----
-async function apiTranscribe(env, body) {
+async function apiTranscribe(env, body, keep) {
   const audio = String((body && body.audio) || "");
   if (!audio) return json({ ok: false, error: "no audio" }, 400);
   // base64は実データの約4/3倍
@@ -82,7 +114,9 @@ async function apiTranscribe(env, body) {
     return json({ ok: false, error: "audio too large" }, 413);
   }
   const hint = dictToHint(body && body.dict);
+  const t0 = Date.now();
   const text = await transcribeWithWhisper(env, louder(audio), hint);
+  keep({ kind: "t", ms: Date.now() - t0, bytes: Math.round((audio.length * 3) / 4), engine: text === null ? "failed" : "whisper" });
   if (text === null) {
     return json({ ok: false, error: "transcribe failed" }, 502);
   }
@@ -90,7 +124,7 @@ async function apiTranscribe(env, body) {
 }
 
 // ---- 整形：テキスト → フィラー除去・整った文章 ----
-async function apiPolish(env, body) {
+async function apiPolish(env, body, keep) {
   const dict = body && body.dict;
   const text = applyContextDict(String((body && body.text) || "").slice(0, LIMITS.maxPolishChars), dict);
   if (!text.trim()) return json({ ok: false, error: "no text" }, 400);
@@ -105,7 +139,9 @@ async function apiPolish(env, body) {
     const t = tidyPolished(s);
     return t && isPlausiblePolish(text, t, style, dict) ? t : null;
   };
-  const claudeRaw = await polishWithClaude(env, system, msg);
+  const t0 = Date.now();
+  // 試すときだけ（debug）モデルを上書きできる。ふだんは wrangler.toml の POLISH_MODEL
+  const claudeRaw = await polishWithClaude(env, system, msg, body && body.debug ? body.model : undefined);
   let out = ok(claudeRaw);
   let engine = "claude";
   // Workers AI（Llama）は頼みごとに答えてしまうことが多いので、Claude が使えないときの代打だけにする
@@ -114,14 +150,16 @@ async function apiPolish(env, body) {
     engine = "workers-ai";
   }
   if (body && body.debug) {
-    return json({ ok: true, debug: { claudeRaw, accepted: out } });
+    return json({ ok: true, debug: { claudeRaw, accepted: out, ms: Date.now() - t0 } });
   }
   if (out === null) {
     const r = cleanFillers(text);
     out = r.text;
     engine = "rules";
   }
-  return json({ ok: true, text: applyContextDict(out, dict), engine });
+  const final = applyContextDict(out, dict);
+  keep({ kind: "p", ms: Date.now() - t0, raw: String((body && body.text) || "").slice(0, 4000), out: final, engine });
+  return json({ ok: true, text: final, engine });
 }
 
 // base64 の WAV を音量補正して base64 に戻す（WAV以外はそのまま）

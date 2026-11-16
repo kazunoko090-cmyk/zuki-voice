@@ -12,6 +12,24 @@ binding = "ASSETS"
 [ai]
 binding = "AI"
 
+# ---- 記録と自動の辞書（D1）----
+# 話した記録（聞き取った文・入力した文・かかった時間）を4週間だけ残し、毎週の見直しに使う。
+# 毎週の見直しで「確か」と判定した言葉は auto_dict に入り、Mac・ブラウザ版の辞書に足して使われる。
+[[d1_databases]]
+binding = "DB"
+database_name = "zuki-voice"
+database_id = "53fe6e9b-52a4-4cd0-aa50-29d6703b64df"
+migrations_dir = "migrations"
+
+# ---- 毎週の言葉の直し（月曜 8:00 日本時間 = 日曜 23:00 UTC）----
+# 止めるときは crons を [] にして npx wrangler deploy
+[triggers]
+crons = ["0 23 * * SUN"]
+
+[vars]
+POLISH_MODEL = "claude-haiku-4-5"
+CHATWORK_ROOM = "448194784"  # ずくと Chat Bot の個別チャット
+
 # ---- 呼び出し回数の上限（同じIPから1分に30回まで）----
 # URL を知った誰かに Claude のクレジットを一気に使われないための保険
 [[ratelimits]]
@@ -28,3 +46,7 @@ simple = { limit = 30, period = 60 }
 # 公開URLでAPIを無断で叩かれたくないときだけ設定する：
 #   npx wrangler secret put APP_PASSWORD
 # 設定すると /api/* は合言葉つきのリクエストだけ通る（画面側は初回に合言葉を聞く）。
+#
+# ---- 毎週の言葉の直しで使う鍵（Secrets）----
+#   TYPESAFE_API_KEY   … Jev（候補を自動で入れてよいかの判定）
+#   CHATWORK_API_TOKEN … 結果を Chat Bot の個別チャットへ送る
