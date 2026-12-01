@@ -2,18 +2,21 @@
 //
 // 1週間分の記録（聞き取った文 → 入力した文）から、Claude が誤変換の候補を出し、
 // Jev が「直すべき誤変換か」「正しい言葉まで変えてしまわないか」を判定する。
-// 両方とも確かなものだけを自動の辞書へ入れ、迷うものは保留にしてずくに番号で見せる。
+// 基準を満たす物は自動の辞書へ入れ、危ない物は入れずに捨てる（まだ起きていれば次の週にまた出る）。
+// 2026-12-01 ずく「基本私が確認しないのでもう全部自動でやって」：保留をやめ、速さも自動で調整する。
 
 import { applyContextDict, LIMITS } from "./cleanup.js";
 
-/** 自動で入れる基準（Jev の確からしさ）。これより迷う物だけ保留にしてずくが選ぶ。
- *  2026-11-16 ずく「上記レベルは全部自動で反映させて」：1回目の4件（直す0.61〜0.91・巻き込み0.20〜0.44）が全部入る線にした */
-export const AUTO_RULE = { minFix: 0.6, maxHarm: 0.45 };
+/** 自動で入れる基準（Jev の確からしさ）。満たさない物は入れずに捨てる。
+ *  2026-11-16 ずく「上記レベルは全部自動で」→ 2026-12-01「全部自動で」で、保留だった物（直す0.54〜0.59・巻き込み0.34〜0.46）も入る線にした */
+export const AUTO_RULE = { minFix: 0.5, maxHarm: 0.6 };
 /** 記録を残す日数 */
 export const KEEP_DAYS = 28;
 /** Claude に見せる最大件数・1件の最大文字数（長すぎる週は新しい方から） */
 const MAX_ENTRIES = 400;
 const MAX_CHARS = 400;
+/** 1週で入れる候補の上限（11/23・11/30 は20件で頭打ちだったので40に） */
+const MAX_CANDIDATES = 40;
 
 /** Claude への指示（候補探し）。辞書の入れ方の決まりは zuki-voice スキルの 2-A と同じ */
 export function candidateSystemPrompt() {
@@ -75,7 +78,7 @@ export function parseCandidates(text, dict) {
     for (const w of splitWords(x && x.w)) have.add(w + "→" + x.r);
   }
   const out = [];
-  for (const c of arr.slice(0, 20)) {
+  for (const c of arr.slice(0, MAX_CANDIDATES)) {
     const r = String((c && c.r) || "").trim().slice(0, 40);
     const ws = splitWords(c && c.w).filter((w) => w !== r && !have.has(w + "→" + r));
     const ctx = splitCtx(c && c.ctx);
@@ -153,10 +156,33 @@ export function maskForJev(text) {
     .replace(/(?<![A-Za-z0-9])[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9])/g, "[鍵らしき文字]");
 }
 
-/** Jev の答えから、自動で入れるか保留かを決める */
+/** Jev の答えから、自動で入れるか捨てるかを決める（Jev が使えない時も捨てる。次の週にまた見る） */
 export function decide(scores) {
-  if (!scores) return "held";
-  return scores.fix >= AUTO_RULE.minFix && scores.harm <= AUTO_RULE.maxHarm ? "added" : "held";
+  if (!scores) return "skipped";
+  return scores.fix >= AUTO_RULE.minFix && scores.harm <= AUTO_RULE.maxHarm ? "added" : "skipped";
+}
+
+/** 速さの自動調整の決まり */
+export const SPEED_RULE = { slowMs: 5000, minParallel: 2, maxParallel: 3, upSlowRatio: 0.03, upMaxMs: 10000, downSlowRatio: 0.01, downMaxMs: 5000 };
+
+/**
+ * その週の文字起こしの時間から、同時に頼む本数（whisper_parallel）を決める。
+ * 遅い回（5秒以上）が3%以上か、最大10秒以上 → 1本増やす（3本まで）。
+ * 3本で、遅い回が1%未満かつ最大5秒未満 → 2本に戻す（使う量を減らす）。
+ */
+export function tuneParallel(cur, tMs) {
+  const v = (tMs || []).filter((x) => Number.isFinite(x));
+  const c = Math.min(SPEED_RULE.maxParallel, Math.max(SPEED_RULE.minParallel, Number(cur) || SPEED_RULE.minParallel));
+  if (v.length < 10) return { next: c, reason: "回数が少ないので変えない" };
+  const slow = v.filter((x) => x >= SPEED_RULE.slowMs).length / v.length;
+  const max = Math.max(...v);
+  if ((slow >= SPEED_RULE.upSlowRatio || max >= SPEED_RULE.upMaxMs) && c < SPEED_RULE.maxParallel) {
+    return { next: c + 1, reason: `遅い回${Math.round(slow * 100)}%・最大${(max / 1000).toFixed(1)}秒なので${c + 1}本に増やす` };
+  }
+  if (c > SPEED_RULE.minParallel && slow < SPEED_RULE.downSlowRatio && max < SPEED_RULE.downMaxMs) {
+    return { next: c - 1, reason: `落ち着いたので${c - 1}本に戻す` };
+  }
+  return { next: c, reason: `遅い回${Math.round(slow * 100)}%・最大${(max / 1000).toFixed(1)}秒なので${c}本のまま` };
 }
 
 /**
@@ -181,12 +207,17 @@ export function mergeDict(dict, auto) {
   return out;
 }
 
-/** 真ん中と最大（秒・小数1桁） */
+/** 真ん中と最大（秒・小数1桁）と、5秒以上の回数 */
 export function speedStats(msList) {
   const v = (msList || []).filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
   if (!v.length) return null;
   const med = v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;
-  return { n: v.length, median: Math.round(med / 100) / 10, max: Math.round(v[v.length - 1] / 100) / 10 };
+  return {
+    n: v.length,
+    median: Math.round(med / 100) / 10,
+    max: Math.round(v[v.length - 1] / 100) / 10,
+    slow: v.filter((x) => x >= SPEED_RULE.slowMs).length,
+  };
 }
 
 /**
@@ -199,12 +230,11 @@ export function weeklyMessage(dateLabel, items, uses, tStats, pStats) {
   if (!items.length) lines.push("✅ 直す言葉はありませんでした");
   for (const it of items) {
     const first = String(it.w).split("、")[0];
-    lines.push(`${it.status === "added" ? "✅" : "⚠"}${it.no} ${first}→${it.r}${it.status === "added" ? "" : "（保留）"}`);
+    lines.push(`${it.status === "added" ? "✅" : "－"}${it.no} ${first}→${it.r}${it.status === "added" ? "" : "（入れない）"}`);
   }
   lines.push(`話した回数 ${uses}回`);
   if (tStats) lines.push(`文字起こし 真ん中${tStats.median}秒／最大${tStats.max}秒`);
   if (pStats) lines.push(`整え 真ん中${pStats.median}秒／最大${pStats.max}秒`);
-  const held = items.some((it) => it.status !== "added");
-  lines.push(held ? "保留を入れる・戻す時は「言葉の直し 番号」" : "戻す時は「言葉の直し 戻す 番号」");
+  lines.push("戻す時は「言葉の直し 戻す 番号」");
   return `[info][title]🎙 Zuki Voice 言葉の直し ${dateLabel}[/title]${lines.join("\n")}[/info]`;
 }

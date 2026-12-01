@@ -70,9 +70,9 @@ export async function polishWithWorkersAI(env, system, text) {
  * @param {string} [hint] 個人辞書の単語ヒント（initial_promptで認識をその表記に寄せる）
  * @returns {Promise<string|null>} 文字起こしテキスト。失敗したら null
  */
-export async function transcribeWithWhisper(env, audioBase64, hint) {
+export async function transcribeWithWhisper(env, audioBase64, hint, parallel) {
   if (!env.AI) return null;
-  // 同じ音声を turbo に2本同時に頼み、先に返ってきた方を使う（2026-11-16）。
+  // 同じ音声を turbo に2本（遅い週は毎週の見直しが自動で3本に）同時に頼み、先に返ってきた方を使う（2026-11-16）。
   // Workers AI は同じ音声でも 1秒〜5秒とムラがあり、遅い方に当たった時の待ちを減らすため。
   // 自動判定だと小声の日本語を英語と誤認することがあるので、日本語に固定する
   const one = async () => {
@@ -87,7 +87,8 @@ export async function transcribeWithWhisper(env, audioBase64, hint) {
     return t;
   };
   try {
-    return await Promise.any([one(), one()]);
+    const n = Math.min(3, Math.max(1, Number(parallel) || 2));
+    return await Promise.any(Array.from({ length: n }, () => one()));
   } catch (e) {
     /* 両方だめなら旧 whisper へ */
   }

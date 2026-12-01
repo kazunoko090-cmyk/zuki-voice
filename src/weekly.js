@@ -10,6 +10,7 @@ import {
   mergeDict,
   speedStats,
   weeklyMessage,
+  tuneParallel,
   KEEP_DAYS,
 } from "./core/weekly.js";
 import { askClaudeForCandidates, askJev, postChatwork } from "./adapters/ai.js";
@@ -30,6 +31,22 @@ export async function loadAutoDict(env, fresh) {
     /* 読めない時は自動の辞書なしで動く */
   }
   return autoCache.rows;
+}
+
+/** 毎週の見直しが自動で変える設定（whisper_parallel など）。1分だけ覚えておく */
+let settingsCache = { at: 0, map: {} };
+export async function loadSettings(env, fresh) {
+  if (!env.DB) return {};
+  if (!fresh && Date.now() - settingsCache.at < 60 * 1000) return settingsCache.map;
+  try {
+    const { results } = await env.DB.prepare("SELECT key, value FROM settings").all();
+    const map = {};
+    for (const r of results || []) map[r.key] = r.value;
+    settingsCache = { at: Date.now(), map };
+  } catch (e) {
+    /* 読めない時は決まった値で動く */
+  }
+  return settingsCache.map;
 }
 
 /** 1回分の記録を残す（返事を遅らせないよう waitUntil で呼ぶ） */
@@ -55,11 +72,17 @@ export async function runWeekly(env, opt = {}) {
   let entries = [];
   let tMs = [];
   let pMs = [];
+  let tMsPrev = [];
+  const since14 = new Date(now.getTime() - 14 * DAY).toISOString();
   if (Array.isArray(opt.records)) {
     entries = opt.records.map((x) => ({ raw: String(x.raw || ""), out: String(x.out || x.raw || "") }));
   } else if (env.DB) {
-    const { results } = await env.DB.prepare("SELECT kind, ms, raw, out FROM uses WHERE at >= ? ORDER BY id").bind(since).all();
+    const { results } = await env.DB.prepare("SELECT at, kind, ms, raw, out FROM uses WHERE at >= ? ORDER BY id").bind(since14).all();
     for (const r of results || []) {
+      if (r.at < since) {
+        if (r.kind === "t") tMsPrev.push(r.ms);
+        continue;
+      }
       if (r.kind === "p") {
         entries.push({ raw: r.raw, out: r.out });
         pMs.push(r.ms);
@@ -106,6 +129,17 @@ export async function runWeekly(env, opt = {}) {
   const label = `${jst.getUTCMonth() + 1}/${jst.getUTCDate()}`;
   const message = weeklyMessage(label, items, entries.length, speedStats(tMs), speedStats(pMs));
 
+  // 速さ：文字起こしを同時に頼む本数を、その週の遅さで自動で決める（2026-12-01 ずく「全部自動で」）
+  const settings = await loadSettings(env, true);
+  const curParallel = Number(settings.whisper_parallel || 2);
+  const tune = Array.isArray(opt.records) ? { next: curParallel, reason: "試しなので変えない" } : tuneParallel(curParallel, tMs);
+  const speed = {
+    t: speedStats(tMs),
+    tPrev: speedStats(tMsPrev),
+    p: speedStats(pMs),
+    parallel: { from: curParallel, to: tune.next, reason: tune.reason },
+  };
+
   let sent = false;
   if (!opt.dry) {
     const at = now.toISOString();
@@ -115,12 +149,19 @@ export async function runWeekly(env, opt = {}) {
       ).bind(it.r, it.w, it.ctx || null, at, it.example, it.why, it.fix, it.harm).run();
     }
     autoCache.at = 0;
-    await env.DB.prepare("INSERT INTO reviews (at, items, message) VALUES (?, ?, ?)").bind(at, JSON.stringify(items), message).run();
+    await env.DB.prepare("INSERT INTO reviews (at, items, message, speed) VALUES (?, ?, ?, ?)")
+      .bind(at, JSON.stringify(items), message, JSON.stringify(speed)).run();
+    if (tune.next !== curParallel) {
+      await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('whisper_parallel', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+        .bind(String(tune.next), at).run();
+      settingsCache.at = 0;
+    }
     await env.DB.prepare("DELETE FROM uses WHERE at < ?").bind(new Date(now.getTime() - KEEP_DAYS * DAY).toISOString()).run();
-    // 全部自動で入った週は送らない（2026-11-16 ずく「自動反映の時は報告なしでいい」）。保留がある週だけ送る
-    if (opt.send !== false && items.some((x) => x.status !== "added")) sent = await postChatwork(env, message);
+    // 全部自動なので送らない（2026-12-01 ずく「基本私が確認しない」）。失敗した時だけ index.js が送る。
+    // opt.send === true の時だけ（手で試す時）送る
+    if (opt.send === true) sent = await postChatwork(env, message);
   }
-  return { entries: entries.length, items, message, sent, claudeRaw: opt.debug ? reply : undefined };
+  return { entries: entries.length, items, message, speed, sent, claudeRaw: opt.debug ? reply : undefined };
 }
 
 /**
@@ -133,9 +174,9 @@ export async function autoDictAction(env, body) {
     const { results } = await env.DB.prepare("SELECT * FROM auto_dict ORDER BY id").all();
     return { rows: results || [] };
   }
-  const last = await env.DB.prepare("SELECT id, at, items, message FROM reviews ORDER BY id DESC LIMIT 1").first();
+  const last = await env.DB.prepare("SELECT id, at, items, message, speed FROM reviews ORDER BY id DESC LIMIT 1").first();
   const items = last ? JSON.parse(last.items) : [];
-  if (action === "last") return { review: last ? { at: last.at, items, message: last.message } : null };
+  if (action === "last") return { review: last ? { at: last.at, items, message: last.message, speed: last.speed ? JSON.parse(last.speed) : null } : null };
   const nos = (Array.isArray(body.nos) ? body.nos : []).map(Number);
   const picked = items.filter((it) => nos.includes(it.no));
   const done = [];

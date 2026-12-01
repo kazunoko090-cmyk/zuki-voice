@@ -21,7 +21,7 @@ import {
   transcribeWithWhisper,
 } from "./adapters/ai.js";
 import { mergeDict } from "./core/weekly.js";
-import { loadAutoDict, recordUse, runWeekly, autoDictAction } from "./weekly.js";
+import { loadAutoDict, loadSettings, recordUse, runWeekly, autoDictAction } from "./weekly.js";
 
 export default {
   async fetch(request, env, ctx) {
@@ -115,7 +115,8 @@ async function apiTranscribe(env, body, keep) {
   }
   const hint = dictToHint(body && body.dict);
   const t0 = Date.now();
-  const text = await transcribeWithWhisper(env, louder(audio), hint);
+  const settings = await loadSettings(env);
+  const text = await transcribeWithWhisper(env, louder(audio), hint, settings.whisper_parallel);
   keep({ kind: "t", ms: Date.now() - t0, bytes: Math.round((audio.length * 3) / 4), engine: text === null ? "failed" : "whisper" });
   if (text === null) {
     return json({ ok: false, error: "transcribe failed" }, 502);
