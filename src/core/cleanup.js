@@ -257,6 +257,6 @@ export function stripWhisperPhantoms(text) {
 export const LIMITS = {
   maxPolishChars: 8000, // 1回の整形に渡す最大文字数
   maxAudioBytes: 24 * 1024 * 1024, // 音声の最大サイズ（約24MB）
-  maxDictEntries: 100, // 個人辞書の最大登録数
+  maxDictEntries: 300, // 個人辞書の最大登録数（Mac の辞書＋自動の辞書。2026-12-04 100件で新しい言葉が切れていたので300に）
   maxGain: 20, // 小声を持ち上げる最大倍率（雑音まで持ち上げすぎないように）
 };

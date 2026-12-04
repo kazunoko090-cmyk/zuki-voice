@@ -21,10 +21,11 @@ database_name = "zuki-voice"
 database_id = "53fe6e9b-52a4-4cd0-aa50-29d6703b64df"
 migrations_dir = "migrations"
 
-# ---- 毎週の言葉の直し（月曜 8:00 日本時間 = 日曜 23:00 UTC）----
+# ---- 言葉の直し（毎朝 8:00 日本時間 = 前日 23:00 UTC）。速さの調整は月曜の朝だけ ----
+# 2026-12-04 ずく「変換が怪しくなった」：新しい言葉の聞き間違いが最大1週間残っていたので、毎朝に
 # 止めるときは crons を [] にして npx wrangler deploy
 [triggers]
-crons = ["0 23 * * SUN"]
+crons = ["0 23 * * *"]
 
 [vars]
 POLISH_MODEL = "claude-haiku-4-5"

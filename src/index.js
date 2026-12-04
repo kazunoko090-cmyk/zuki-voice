@@ -39,7 +39,8 @@ export default {
   async scheduled(event, env, ctx) {
     // 失敗した時だけは知らせる（黙って止まっているのに気づけないため）
     ctx.waitUntil(
-      runWeekly(env, {}).catch((e) =>
+      // 毎朝 8:00（日本時間）。速さ（同時に頼む本数）の調整は月曜の朝だけ（1週間分で決めるため）
+      runWeekly(env, { tune: new Date(event.scheduledTime + 9 * 3600 * 1000).getUTCDay() === 1 }).catch((e) =>
         postChatwork(env, `[info][title]⚠ Zuki Voice 言葉の直しが失敗[/title]${String((e && e.message) || e).slice(0, 80)}\nAIに「Zuki Voice 言葉の直し 失敗」と伝えてください[/info]`)
       )
     );
@@ -113,10 +114,11 @@ async function apiTranscribe(env, body, keep) {
   if (audio.length > (LIMITS.maxAudioBytes * 4) / 3) {
     return json({ ok: false, error: "audio too large" }, 413);
   }
-  const hint = dictToHint(body && body.dict);
+  // 試すときだけ（debug）ヒントと同時に頼む本数を上書きできる
+  const hint = body && body.debug && typeof body.hint === "string" ? body.hint : dictToHint(body && body.dict);
   const t0 = Date.now();
   const settings = await loadSettings(env);
-  const text = await transcribeWithWhisper(env, louder(audio), hint, settings.whisper_parallel);
+  const text = await transcribeWithWhisper(env, louder(audio), hint, body && body.debug && body.parallel ? body.parallel : settings.whisper_parallel);
   keep({ kind: "t", ms: Date.now() - t0, bytes: Math.round((audio.length * 3) / 4), engine: text === null ? "failed" : "whisper" });
   if (text === null) {
     return json({ ok: false, error: "transcribe failed" }, 502);

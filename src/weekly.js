@@ -132,7 +132,11 @@ export async function runWeekly(env, opt = {}) {
   // 速さ：文字起こしを同時に頼む本数を、その週の遅さで自動で決める（2026-12-01 ずく「全部自動で」）
   const settings = await loadSettings(env, true);
   const curParallel = Number(settings.whisper_parallel || 2);
-  const tune = Array.isArray(opt.records) ? { next: curParallel, reason: "試しなので変えない" } : tuneParallel(curParallel, tMs);
+  const tune = Array.isArray(opt.records)
+    ? { next: curParallel, reason: "試しなので変えない" }
+    : opt.tune === false
+      ? { next: curParallel, reason: "月曜以外は変えない" }
+      : tuneParallel(curParallel, tMs);
   const speed = {
     t: speedStats(tMs),
     tPrev: speedStats(tMsPrev),
