@@ -57,9 +57,17 @@ async function handleApi(request, env, url, ctx) {
 
   // 合言葉（APP_PASSWORD）があれば、それを持っている呼び出しだけ通す（Mac アプリは key ファイル、ブラウザ版は初回に入力）。
   // 無い間だけ、見た目（Mac アプリの UA か、このサイト自身の画面か）で見分ける
+  // 外注さん用の合言葉（GUEST_PASSWORD）：文字起こしと整えるだけ。話した記録は残さず、毎朝の辞書づくりに混ぜない。
+  // ずくの合言葉と別なので、外注さんの分だけ変えられる（2026-12-05 ずく「専用を作って」）
+  let guest = false;
   if (env.APP_PASSWORD) {
     const k = request.headers.get("x-app-key") || "";
-    if (k !== env.APP_PASSWORD) {
+    if (env.GUEST_PASSWORD && k === env.GUEST_PASSWORD) {
+      guest = true;
+      if (url.pathname !== "/api/transcribe" && url.pathname !== "/api/polish") {
+        return json({ ok: false, error: "forbidden" }, 403);
+      }
+    } else if (k !== env.APP_PASSWORD) {
       return json({ ok: false, error: "unauthorized" }, 401);
     }
   } else {
@@ -98,8 +106,9 @@ async function handleApi(request, env, url, ctx) {
 
   // 本人の辞書に、毎週の見直しで入れた自動の辞書を足す
   if (body && typeof body === "object") body.dict = mergeDict(body.dict, await loadAutoDict(env));
+  if (guest && body && typeof body === "object") delete body.debug;
   const keep = (row) => {
-    if (!body.nolog && !body.debug && ctx) ctx.waitUntil(recordUse(env, row));
+    if (!guest && !body.nolog && !body.debug && ctx) ctx.waitUntil(recordUse(env, row));
   };
   if (url.pathname === "/api/transcribe") return apiTranscribe(env, body, keep);
   if (url.pathname === "/api/polish") return apiPolish(env, body, keep);

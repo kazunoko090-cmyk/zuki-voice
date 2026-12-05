@@ -55,6 +55,8 @@ npx wrangler secret put APP_PASSWORD
 - 個人辞書は `~/Library/Application Support/ZukiVoice/dict.json`
 - 初回だけ「マイク」と「アクセシビリティ（貼り付け用）」の許可が必要
 - サーバーの合言葉は `~/Library/Application Support/ZukiVoice/key`（Worker の `APP_PASSWORD` と同じ値）。ブラウザ版は初回にこの合言葉を聞く
+- 外注さん用の合言葉は `~/Library/Application Support/ZukiVoice/guest-key`（Worker の `GUEST_PASSWORD`）。外注さんはブラウザ版（https://zuki-voice.kazunoko090.workers.dev/app）に最初の1回だけ入れる。できるのは文字起こしと整えるだけで、話した記録は残さず、毎朝の辞書づくりに混ぜない（2026-12-05）
+- 外注さんの合言葉を変える（辞めた人が出た時）：新しい値を guest-key に書いて `tr -d '\n' < ~/Library/Application\ Support/ZukiVoice/guest-key | npx wrangler secret put GUEST_PASSWORD`。全員に新しい値を配り直す。ずくの Mac アプリはそのまま使える
 - 入力したあと、クリップボードは元に戻る。ログは 64KB を超えると直近だけに縮む
 
 ## 言葉を覚えさせる（個人辞書）
