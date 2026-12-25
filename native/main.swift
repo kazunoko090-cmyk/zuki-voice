@@ -12,16 +12,23 @@ import CoreAudio
 import AudioToolbox
 import ServiceManagement
 
+#if !TESTING // 試し用（tools/test-native.sh）では、送り先・置き場所・貼り付けを testing.swift の物に替える
 let API = "https://zuki-voice.kazunoko090.workers.dev"
 let toggleNote = "com.kazunoko090.zukivoice.toggle"
 let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("ZukiVoice")
+let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/ZukiVoice.log")
+let board = NSPasteboard.general
+func micStatus() -> AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
+func canPaste() -> Bool { AXIsProcessTrusted() }
+#endif
 let maxRecordSeconds: TimeInterval = 300
+/// 録音の準備・片付けがこの秒数で終わらなければ、固まったと見て起動し直す（ふだんは1秒以内）
+let stuckSeconds: TimeInterval = 3
 
 // 動作の記録（~/Library/Logs/ZukiVoice.log）。うまく動かないときの手がかり用
 // 誤変換を直すときに「何と聞き取られたか」を見たいので直近は残すが、
 // 話した内容が溜まり続けないよう、64KB を超えたら新しい方の 300 行だけにする
-let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/ZukiVoice.log")
 let logMaxBytes = 64 * 1024
 let logKeepLines = 300
 
@@ -33,7 +40,9 @@ func trimLog() {
     try? kept.write(to: logURL, atomically: true, encoding: .utf8)
 }
 
+private let logLock = NSLock()
 func zlog(_ msg: String) {
+    logLock.lock(); defer { logLock.unlock() } // 録音の準備や送信は別の流れから書くため
     let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
     let line = "\(f.string(from: Date()))  \(msg)\n"
     if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
@@ -112,17 +121,17 @@ func builtInInputDevice() -> AudioDeviceID? {
 
 enum RecError: Error { case noInput }
 
+#if !TESTING
 final class Recorder {
     private let engine = AVAudioEngine()
     private var file: AVAudioFile?
     private var converter: AVAudioConverter?
+    private let fileLock = NSLock() // 止める時に、書いている途中の最後のひとかけらを待つため
     private(set) var url: URL
     var onLevel: ((Float) -> Void)?
     var peak: Float = 0
 
-    init() {
-        url = FileManager.default.temporaryDirectory.appendingPathComponent("zv-\(UUID().uuidString).wav")
-    }
+    init() { url = Store.newRecordingURL() }
 
     func start() throws {
         let input = engine.inputNode
@@ -160,6 +169,7 @@ final class Recorder {
             if level > peak { peak = level }
             DispatchQueue.main.async { self.onLevel?(level) }
         }
+        fileLock.lock(); defer { fileLock.unlock() }
         guard let conv = converter, let file = file else { return }
         let cap = AVAudioFrameCount(Double(buf.frameLength) * outFmt.sampleRate / buf.format.sampleRate) + 64
         guard let out = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: cap) else { return }
@@ -177,6 +187,7 @@ final class Recorder {
     func stop() {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        fileLock.lock(); defer { fileLock.unlock() }
         file = nil // ここでWAVが閉じられる
         converter = nil
     }
@@ -186,6 +197,7 @@ final class Recorder {
         try? FileManager.default.removeItem(at: url)
     }
 }
+#endif
 
 // MARK: - ピルの部品
 
@@ -248,7 +260,7 @@ final class CircleButton: NSView {
 // MARK: - アプリ本体
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    enum State { case idle, recording, busy }
+    enum State { case idle, preparing, recording, busy }
 
     let W: CGFloat = 136, H: CGFloat = 32
     var panel: PillPanel!
@@ -261,17 +273,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var state: State = .idle
     var recorder: Recorder?
     var autoStop: Timer?
+    // 録音の準備と片付けは、アプリの中心の流れ（画面・fn の合図）から外した所でやる。
+    // Mac の音の仕組みがたまに返事をしなくなり（11/16〜12/25 に12回）、中心でやると fn ごと固まるため
+    var recQueue = DispatchQueue(label: "zukivoice.recorder", qos: .userInitiated)
+    var attempt = 0          // 何回目の準備か（前の準備の遅れた返事を捨てるため）
+    var finishWhenReady = false
+    var cancelWhenReady = false
+    var tries = 0            // 固まって起動し直した回数
+    var statusItem: NSStatusItem?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         trimLog()
         buildPanel()
         _ = loadDict()
+        Store.rescue()
+        refreshMenu()
         registerToggle()
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--tries"), i + 1 < args.count { tries = Int(args[i + 1]) ?? 0 }
+        #if !TESTING
         // 貼り付け（⌘V を送る）にはアクセシビリティ許可が要る。未許可なら一度だけ案内が出る
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
         if #available(macOS 13.0, *) { try? SMAppService.mainApp.register() } // ログイン時に自動起動
-        if CommandLine.arguments.contains("--toggle") { toggle() }
+        #endif
+        if args.contains("--toggle") { toggle() }
+        if args.contains("--again") { showError("もう一度fn") }
     }
 
     // fn（Karabiner）からの合図を受け取る
@@ -282,6 +309,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let me = Unmanaged<AppDelegate>.fromOpaque(observer).takeUnretainedValue()
             DispatchQueue.main.async { me.toggle() }
         }, toggleNote as CFString, nil, .deliverImmediately)
+        #if TESTING // メニューの1つ目の「送り直す」を押したことにする
+        CFNotificationCenterAddObserver(center, Unmanaged.passUnretained(self).toOpaque(), { _, o, _, _, _ in
+            guard let o = o else { return }
+            let me = Unmanaged<AppDelegate>.fromOpaque(o).takeUnretainedValue()
+            DispatchQueue.main.async { me.statusItem?.menu?.items.first { $0.submenu != nil }?.submenu?.performActionForItem(at: 0) }
+        }, "com.kazunoko090.zukivoice.test.resend" as CFString, nil, .deliverImmediately)
+        #endif
     }
 
     func buildPanel() {
@@ -357,14 +391,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         zlog("合図を受信 state=\(state)")
         switch state {
         case .idle: startRecording()
+        case .preparing: finishWhenReady = true // 準備が終わったら、すぐ止める
         case .recording: finish()
         case .busy: break
         }
     }
 
     func startRecording() {
-        zlog("マイク許可=\(AVCaptureDevice.authorizationStatus(for: .audio).rawValue)（0未確認 1制限 2拒否 3許可）")
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        zlog("マイク許可=\(micStatus().rawValue)（0未確認 1制限 2拒否 3許可）")
+        switch micStatus() {
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { ok in
                 DispatchQueue.main.async { if ok { self.startRecording() } }
@@ -376,24 +411,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default: break
         }
 
-        let rec = Recorder()
-        rec.onLevel = { [weak self] l in self?.wave.push(l) }
-        do { try rec.start() } catch { zlog("録音開始に失敗: \(error)"); showError("マイク不可"); return }
+        state = .preparing
+        attempt += 1
+        finishWhenReady = false; cancelWhenReady = false
+        let me = attempt
+        recQueue.async {
+            let rec = Recorder()
+            rec.onLevel = { [weak self] l in self?.wave.push(l) }
+            var failed: Error?
+            do { try rec.start() } catch { failed = error }
+            DispatchQueue.main.async { self.prepared(me, rec, failed) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            guard self.state == .preparing, self.attempt == me, !self.cancelWhenReady else { return }
+            self.okBtn.enabled = false; self.xBtn.enabled = true
+            self.showPanel(); self.say("準備中")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + stuckSeconds) {
+            guard self.state == .preparing, self.attempt == me else { return }
+            // 1回目は、起動し直してそのまま録音を始める。2回続いたら、始めずに知らせる
+            let goOn = self.tries < 1 && !self.cancelWhenReady && !self.finishWhenReady
+            zlog("録音の準備が\(Int(stuckSeconds))秒で終わらないので、自分で起動し直す（\(self.tries + 1)回目\(goOn ? "・そのまま録音を始める" : "")）")
+            self.relaunch(goOn ? ["--toggle", "--tries", String(self.tries + 1)] : self.cancelWhenReady ? [] : ["--again"])
+        }
+    }
+
+    /// 録音の準備が終わった（main で呼ぶ）
+    func prepared(_ me: Int, _ rec: Recorder, _ failed: Error?) {
+        guard state == .preparing, attempt == me else { return }
+        tries = 0
+        if let e = failed {
+            zlog("録音開始に失敗: \(e)")
+            try? FileManager.default.removeItem(at: rec.url)
+            showError("マイク不可")
+            return
+        }
         zlog("録音開始")
         recorder = rec
         state = .recording
+        if cancelWhenReady { cancel(); return }
         wave.reset(); wave.isHidden = false
         label.isHidden = true
         spinner.stopAnimation(nil)
         okBtn.enabled = true; xBtn.enabled = true
         showPanel()
         autoStop = Timer.scheduledTimer(withTimeInterval: maxRecordSeconds, repeats: false) { [weak self] _ in self?.finish() }
+        if finishWhenReady { finish() }
+    }
+
+    /// 自分を終わらせて、もう一度起動する。固まった流れが残っていると普通には終われないので、すぐに抜ける
+    func relaunch(_ args: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        // 前の自分が消えるのを待ってから開く。開けなければ少し待って開き直す（見張り役が先に開いていれば何もしない）
+        p.arguments = ["-c", """
+            app="$1"; exe="$2"; old="$3"; shift 3
+            while kill -0 "$old" 2>/dev/null; do sleep 0.05; done
+            for i in 1 2 3 4 5 6; do
+              /usr/bin/open -g "$app" --args "$@"
+              sleep 0.5
+              /usr/bin/pgrep -f "$exe" >/dev/null && exit 0
+            done
+            """, "sh", Bundle.main.bundlePath, Bundle.main.executablePath ?? "", String(getpid())] + args
+        do { try p.run() } catch { zlog("起動し直せなかった: \(error)（見張り役が起動する）") }
+        _exit(0)
     }
 
     func cancel() {
-        guard state == .recording else { return }
+        if state == .preparing { cancelWhenReady = true; panel.orderOut(nil); return }
+        guard state == .recording, let rec = recorder else { return }
         autoStop?.invalidate()
-        recorder?.discard(); recorder = nil
+        recorder = nil
+        recQueue.async { rec.discard() }
         state = .idle
         hidePanel()
     }
@@ -401,25 +490,113 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func finish() {
         guard state == .recording, let rec = recorder else { return }
         autoStop?.invalidate()
-        rec.stop(); recorder = nil
-        zlog("録音停止 最大音量=\(String(format: "%.2f", rec.peak))（0.05未満なら無音）")
+        recorder = nil
         state = .busy
-        okBtn.enabled = false; xBtn.enabled = false
-        wave.isHidden = true; label.isHidden = true
-        spinner.startAnimation(nil)
-
-        let url = rec.url
-        Task {
-            let text = await self.process(url)
-            try? FileManager.default.removeItem(at: url)
-            await MainActor.run { self.deliver(text) }
+        showBusy()
+        var stopped = false
+        recQueue.async {
+            rec.stop()
+            DispatchQueue.main.async {
+                stopped = true
+                zlog("録音停止 最大音量=\(String(format: "%.2f", rec.peak))（0.05未満なら無音）")
+                self.send(rec.url, silent: rec.peak < 0.05, retry: false)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + stuckSeconds) {
+            guard !stopped else { return }
+            // 録音のファイルは残っているので、起動した時に「送れなかった録音」に移る
+            zlog("録音の片付けが\(Int(stuckSeconds))秒で終わらないので、自分で起動し直す")
+            self.relaunch(["--again"])
         }
     }
 
-    func process(_ url: URL) async -> String? {
-        let data = (try? Data(contentsOf: url)) ?? Data()
+    func showBusy() {
+        okBtn.enabled = false; xBtn.enabled = false
+        wave.isHidden = true; label.isHidden = true
+        spinner.startAnimation(nil)
+    }
+
+    /// 録音を送り、入力まで進める。retry はメニューからの送り直し
+    func send(_ url: URL, silent: Bool, retry: Bool) {
+        Task {
+            let r = await self.process(url)
+            await MainActor.run {
+                switch r {
+                case .text(let t):
+                    // 先に入力（またはコピー）して、録音はその後に消す
+                    self.deliver(t, copyOnly: retry)
+                    try? FileManager.default.removeItem(at: url)
+                case .tooShort:
+                    try? FileManager.default.removeItem(at: url)
+                    self.showError("聞き取れず")
+                case .notHeard where silent && !retry:
+                    try? FileManager.default.removeItem(at: url) // 無音は残さない
+                    self.showError("聞き取れず")
+                case .notHeard, .failed:
+                    let kept = retry || Store.save(url)
+                    self.showError((r.isFailed ? "送れず" : "聞けず") + (kept ? "保存" : ""))
+                }
+                self.refreshMenu()
+            }
+        }
+    }
+
+    // MARK: 送れなかった録音のメニュー（ある時だけ、画面の上のメニューバーに出る）
+
+    func refreshMenu() {
+        let list = Store.list()
+        if list.isEmpty {
+            if let s = statusItem { NSStatusBar.system.removeStatusItem(s); statusItem = nil }
+            return
+        }
+        let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = item
+        item.button?.image = NSImage(systemSymbolName: "waveform.badge.exclamationmark", accessibilityDescription: "送れなかった録音")
+            ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: "送れなかった録音")
+        item.button?.imagePosition = .imageLeading
+        item.button?.title = " \(list.count)"
+        let menu = NSMenu()
+        menu.addItem(withTitle: "送れなかった録音（送り直すと、文がコピーされます）", action: nil, keyEquivalent: "")
+        menu.addItem(.separator())
+        for u in list {
+            let row = NSMenuItem(title: u.title, action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            for (t, a) in [("送り直す", #selector(resend(_:))), ("消す", #selector(forget(_:)))] {
+                let m = NSMenuItem(title: t, action: a, keyEquivalent: "")
+                m.target = self
+                m.representedObject = u.url
+                sub.addItem(m)
+            }
+            row.submenu = sub
+            menu.addItem(row)
+        }
+        item.menu = menu
+    }
+
+    @objc func resend(_ m: NSMenuItem) {
+        guard state == .idle, let url = m.representedObject as? URL else { return }
+        zlog("メニューから送り直す \(url.lastPathComponent)")
+        state = .busy
+        showPanel(); showBusy()
+        send(url, silent: false, retry: true)
+    }
+
+    @objc func forget(_ m: NSMenuItem) {
+        guard let url = m.representedObject as? URL else { return }
+        try? FileManager.default.removeItem(at: url)
+        zlog("メニューから消した \(url.lastPathComponent)")
+        refreshMenu()
+    }
+
+    enum Outcome {
+        case text(String), tooShort, notHeard, failed
+        var isFailed: Bool { if case .failed = self { return true }; return false }
+    }
+
+    func process(_ url: URL) async -> Outcome {
+        guard let data = try? Data(contentsOf: url) else { zlog("録音を読めない \(url.lastPathComponent)"); return .failed }
         zlog("録音サイズ \(data.count) bytes（約\(data.count / 32000)秒）")
-        guard data.count > 8000 else { return nil } // 約0.25秒未満は無音扱い
+        guard data.count > 8000 else { return .tooShort } // 約0.25秒未満は無音扱い
         let dict = loadDict()
         // 音量をそろえて AAC に圧縮してから送る（送る量が約1/7になり待ち時間が約半分）。失敗したら WAV のまま
         var upload = data
@@ -429,27 +606,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         zlog("送信 \(upload.count / 1024)KB（\(upload.count == data.count ? "WAVのまま" : "圧縮")）")
         let t0 = Date()
-        guard let t = await post("/api/transcribe", ["audio": upload.base64EncodedString(), "dict": dict]),
-              (t["ok"] as? Bool) == true,
-              let raw = (t["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
-        else { zlog("文字起こし失敗"); return nil }
+        // 短い録音は5秒、長い録音は10秒たっても返事が無ければ、もう1本送る。全部で45秒であきらめて録音を残す
+        let t = await Sender.call("/api/transcribe", ["audio": upload.base64EncodedString(), "dict": dict], name: "文字起こし",
+                                  resendAfter: data.count / 32000 < 30 ? 5 : 10, limit: 45)
+        guard let raw = t.text else { zlog("文字起こし失敗"); return t.notHeard ? .notHeard : .failed }
         zlog("文字起こし（\(String(format: "%.1f", Date().timeIntervalSince(t0)))秒）: \(raw.prefix(40))")
-        if let p = await post("/api/polish", ["text": raw, "style": "clean", "dict": dict]),
-           (p["ok"] as? Bool) == true, let out = p["text"] as? String, !out.isEmpty {
-            return out
-        }
-        return raw
+        let p = await Sender.call("/api/polish", ["text": raw, "style": "clean", "dict": dict], name: "整え",
+                                  resendAfter: min(10, 5 + Double(raw.count) / 100), limit: 25)
+        if let out = p.text { return .text(out) }
+        zlog("整えられなかったので、聞き取ったままの文を入れる")
+        return .text(raw)
     }
 
-    func deliver(_ text: String?) {
+    func deliver(_ text: String, copyOnly: Bool) {
         state = .idle
-        guard let text = text else { showError("聞き取れず"); return }
-        zlog("完成 \(text.count)文字 / 貼り付け許可=\(AXIsProcessTrusted())")
-        let pb = NSPasteboard.general
+        zlog("完成 \(text.count)文字 / 貼り付け許可=\(canPaste())\(copyOnly ? "（送り直し・コピーだけ）" : "")")
+        let pb = board
+        if copyOnly { // メニューからの送り直しは、どこに入れるか分からないので、コピーして知らせる
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            say("コピー済み ⌘V")
+            hidePanel(after: 2.5)
+            return
+        }
         let saved = snapshotPasteboard(pb)
         pb.clearContents()
         pb.setString(text, forType: .string)
-        if AXIsProcessTrusted() {
+        if canPaste() {
             pasteCmdV()
             say("✓")
             hidePanel(after: 0.5)
@@ -494,6 +677,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func pasteCmdV() {
+        #if TESTING
+        testPaste()
+        #else
         let src = CGEventSource(stateID: .combinedSessionState)
         let down = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true) // 9 = V
         let up = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false)
@@ -501,23 +687,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         up?.flags = .maskCommand
         down?.post(tap: .cghidEventTap)
         up?.post(tap: .cghidEventTap)
-    }
-
-    func post(_ path: String, _ body: [String: Any]) async -> [String: Any]? {
-        guard let u = URL(string: API + path) else { return nil }
-        var req = URLRequest(url: u)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 60
-        req.setValue("application/json", forHTTPHeaderField: "content-type")
-        // workers.dev は一部のUAを弾くのでブラウザ相当のUAを名乗る
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ZukiVoice/1.0", forHTTPHeaderField: "User-Agent")
-        if let k = appKey() { req.setValue(k, forHTTPHeaderField: "x-app-key") }
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (d, resp) = try? await URLSession.shared.data(for: req) else { zlog("通信失敗 \(path)"); return nil }
-        if let code = (resp as? HTTPURLResponse)?.statusCode, code != 200 {
-            zlog("サーバーが断った \(path) status=\(code)（401なら合言葉が合っていない）")
-        }
-        return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+        #endif
     }
 }
 

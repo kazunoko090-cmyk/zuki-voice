@@ -47,7 +47,9 @@ npx wrangler secret put APP_PASSWORD
 `native/` にあるネイティブアプリ。fn を1回タップ → 右下に小さなピルが出て録音、もう1回タップ → 整形されて元の場所に貼り付け。
 
 ```bash
-./native/build.sh   # ビルドして /Applications/Zuki Voice.app に入れる
+./native/build.sh             # 組むだけ（native/.build/。今のアプリには触らない）
+./native/build.sh --test && python3 tools/test-native.py   # 試し用を組んで、固まり・通信切れ・送り直しを確かめる
+./native/build.sh --install   # 組んだ物を /Applications に入れる（許可の入れ直しが要る）
 ```
 
 - fn キーは Karabiner-Elements で拾い、`notifyutil -p com.kazunoko090.zukivoice.toggle` でアプリに合図する
