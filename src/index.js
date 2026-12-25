@@ -30,7 +30,11 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname.startsWith("/api/")) {
-      return handleApi(request, env, url, ctx);
+      const clock = { from: 0 };
+      const res = await handleApi(request, env, url, ctx, clock);
+      // サーバーでかかった時間（音声を受け取り終わってから）。Mac アプリが、通信の時間と分けて記録に書く（2026-12-25）
+      if (clock.from) res.headers.set("x-zv-ms", String(Date.now() - clock.from));
+      return res;
     }
 
     // それ以外は public/ の静的ファイル（landing / app）
@@ -49,7 +53,7 @@ export default {
   },
 };
 
-async function handleApi(request, env, url, ctx) {
+async function handleApi(request, env, url, ctx, clock) {
   const tStart = Date.now(); // 受け取ってから返すまでの全部の時間（D1 を読む分も入る）
   if (request.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders() });
@@ -96,6 +100,7 @@ async function handleApi(request, env, url, ctx) {
   } catch (e) {
     return json({ ok: false, error: "bad json" }, 400);
   }
+  clock.from = Date.now();
 
   // 毎週の見直しの下見・手動の実行、自動の辞書の出し入れ（合言葉つきの時だけ）
   if (url.pathname === "/api/weekly") {
