@@ -11,6 +11,7 @@ import {
   speedStats,
   weeklyMessage,
   tuneParallel,
+  planDictUpkeep,
   KEEP_DAYS,
 } from "./core/weekly.js";
 import { askClaudeForCandidates, askJev, postChatwork } from "./adapters/ai.js";
@@ -52,8 +53,8 @@ export async function loadSettings(env, fresh) {
 /** 1回分の記録を残す（返事を遅らせないよう waitUntil で呼ぶ） */
 export function recordUse(env, row) {
   if (!env.DB) return Promise.resolve();
-  return env.DB.prepare("INSERT INTO uses (at, kind, ms, bytes, raw, out, engine) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .bind(new Date().toISOString(), row.kind, row.ms ?? null, row.bytes ?? null, row.raw ?? null, row.out ?? null, row.engine ?? null)
+  return env.DB.prepare("INSERT INTO uses (at, kind, ms, bytes, raw, out, engine, tot) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    .bind(new Date().toISOString(), row.kind, row.ms ?? null, row.bytes ?? null, row.raw ?? null, row.out ?? null, row.engine ?? null, row.tot ?? null)
     .run()
     .catch(() => {});
 }
@@ -161,6 +162,7 @@ export async function runWeekly(env, opt = {}) {
       settingsCache.at = 0;
     }
     await env.DB.prepare("DELETE FROM uses WHERE at < ?").bind(new Date(now.getTime() - KEEP_DAYS * DAY).toISOString()).run();
+    speed.dict = await upkeepDict(env, now);
     // 全部自動なので送らない（2026-12-01 ずく「基本私が確認しない」）。失敗した時だけ index.js が送る。
     // opt.send === true の時だけ（手で試す時）送る
     if (opt.send === true) sent = await postChatwork(env, message);
@@ -203,4 +205,19 @@ export async function autoDictAction(env, body) {
   }
   autoCache.at = 0;
   return { done, items };
+}
+
+/** 毎朝：辞書の片付け（同じ「正」をまとめる・上限に近ければ使われていない物を外す。2026-12-25） */
+async function upkeepDict(env, now) {
+  const { results: rows } = await env.DB.prepare("SELECT id, r, w, ctx, added_at FROM auto_dict WHERE active = 1 ORDER BY id").all();
+  const { results: ents } = await env.DB.prepare("SELECT raw, out FROM uses WHERE kind = 'p' AND raw IS NOT NULL").all();
+  const plan = planDictUpkeep(rows || [], ents || [], now.toISOString());
+  for (const m of plan.merge) {
+    await env.DB.prepare("UPDATE auto_dict SET w = ? WHERE id = ?").bind(m.w, m.keep).run();
+    for (const id of m.drop) await env.DB.prepare("UPDATE auto_dict SET active = 0 WHERE id = ?").bind(id).run();
+  }
+  for (const id of plan.retire) await env.DB.prepare("UPDATE auto_dict SET active = 0 WHERE id = ?").bind(id).run();
+  autoCache.at = 0;
+  const left = await loadAutoDict(env, true);
+  return { merged: plan.merge.reduce((n, m) => n + m.drop.length, 0), retired: plan.retire.length, active: left.length };
 }

@@ -12,14 +12,16 @@ import {
   tidyPolished,
   stripWhisperPhantoms,
   applyContextDict,
+  cleanTranscript,
   LIMITS,
 } from "./core/cleanup.js";
 import {
   postChatwork,
   polishWithClaude,
   polishWithWorkersAI,
-  transcribeWithWhisper,
+  transcribeLong,
 } from "./adapters/ai.js";
+import { splitM4a } from "./core/m4a.js";
 import { mergeDict } from "./core/weekly.js";
 import { loadAutoDict, loadSettings, recordUse, runWeekly, autoDictAction } from "./weekly.js";
 
@@ -48,6 +50,7 @@ export default {
 };
 
 async function handleApi(request, env, url, ctx) {
+  const tStart = Date.now(); // 受け取ってから返すまでの全部の時間（D1 を読む分も入る）
   if (request.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders() });
   }
@@ -83,6 +86,10 @@ async function handleApi(request, env, url, ctx) {
     if (!success) return json({ ok: false, error: "too many requests" }, 429);
   }
 
+  // D1 の2つ（自動の辞書・設定）は、音声を受け取っている間に同時に読み始める（順番に読むと、その分待つため。2026-12-25）
+  const autoP = loadAutoDict(env);
+  const settingsP = url.pathname === "/api/transcribe" ? loadSettings(env) : null;
+
   let body;
   try {
     body = await request.json();
@@ -105,34 +112,38 @@ async function handleApi(request, env, url, ctx) {
   }
 
   // 本人の辞書に、毎週の見直しで入れた自動の辞書を足す
-  if (body && typeof body === "object") body.dict = mergeDict(body.dict, await loadAutoDict(env));
+  if (body && typeof body === "object") body.dict = mergeDict(body.dict, await autoP);
   if (guest && body && typeof body === "object") delete body.debug;
   const keep = (row) => {
-    if (!guest && !body.nolog && !body.debug && ctx) ctx.waitUntil(recordUse(env, row));
+    if (!guest && !body.nolog && !body.debug && ctx) ctx.waitUntil(recordUse(env, { ...row, tot: Date.now() - tStart }));
   };
-  if (url.pathname === "/api/transcribe") return apiTranscribe(env, body, keep);
+  if (url.pathname === "/api/transcribe") return apiTranscribe(env, body, keep, settingsP, tStart);
   if (url.pathname === "/api/polish") return apiPolish(env, body, keep);
   return json({ ok: false, error: "not found" }, 404);
 }
 
 // ---- 文字起こし：音声(base64) → テキスト ----
-async function apiTranscribe(env, body, keep) {
+async function apiTranscribe(env, body, keep, settingsP, tStart) {
   const audio = String((body && body.audio) || "");
   if (!audio) return json({ ok: false, error: "no audio" }, 400);
   // base64は実データの約4/3倍
   if (audio.length > (LIMITS.maxAudioBytes * 4) / 3) {
     return json({ ok: false, error: "audio too large" }, 413);
   }
+  const settings = (await settingsP) || {};
   // 試すときだけ（debug）ヒントと同時に頼む本数を上書きできる
   const hint = body && body.debug && typeof body.hint === "string" ? body.hint : dictToHint(body && body.dict);
   const t0 = Date.now();
-  const settings = await loadSettings(env);
-  const text = await transcribeWithWhisper(env, louder(audio), hint, body && body.debug && body.parallel ? body.parallel : settings.whisper_parallel);
-  keep({ kind: "t", ms: Date.now() - t0, bytes: Math.round((audio.length * 3) / 4), engine: text === null ? "failed" : "whisper" });
-  if (text === null) {
+  const parts = body.debug && body.nosplit ? null : splitLong(audio);
+  const r = await transcribeLong(env, louder(audio), parts, hint, body.debug && body.parallel ? body.parallel : settings.whisper_parallel, cleanTranscript);
+  const text = r.text ? stripWhisperPhantoms(r.text) : "";
+  const engine = text ? r.engine : "failed";
+  keep({ kind: "t", ms: Date.now() - t0, bytes: Math.round((audio.length * 3) / 4), engine, raw: engine === "whisper" || engine === "whisper-split" ? null : String(r.raw || r.text || "").slice(0, 4000) || null });
+  if (!text) {
     return json({ ok: false, error: "transcribe failed" }, 502);
   }
-  return json({ ok: true, text: stripWhisperPhantoms(text) });
+  if (body.debug) return json({ ok: true, text, engine, debug: { before: t0 - tStart, ai: Date.now() - t0, parts: parts ? parts.length : 1 } });
+  return json({ ok: true, text });
 }
 
 // ---- 整形：テキスト → フィラー除去・整った文章 ----
@@ -153,7 +164,9 @@ async function apiPolish(env, body, keep) {
   };
   const t0 = Date.now();
   // 試すときだけ（debug）モデルを上書きできる。ふだんは wrangler.toml の POLISH_MODEL
-  const claudeRaw = await polishWithClaude(env, system, msg, body && body.debug ? body.model : undefined);
+  // なかなか返らない時は、同じ頼みをもう1本出して早い方を使う（2026-12-25。たまに30秒以上かかる回があったため）
+  const model = body && body.debug ? body.model : undefined;
+  const claudeRaw = await hedged(() => polishWithClaude(env, system, msg, model), 2500 + text.length * 6);
   let out = ok(claudeRaw);
   let engine = "claude";
   // Workers AI（Llama）は頼みごとに答えてしまうことが多いので、Claude が使えないときの代打だけにする
@@ -172,6 +185,41 @@ async function apiPolish(env, body, keep) {
   const final = applyContextDict(out, dict);
   keep({ kind: "p", ms: Date.now() - t0, raw: String((body && body.text) || "").slice(0, 4000), out: final, engine });
   return json({ ok: true, text: final, engine });
+}
+
+/**
+ * fn を1本走らせ、waitMs たっても返らなければもう1本走らせて、先に中身が返った方を使う。
+ * どちらも null（失敗）なら null。
+ */
+async function hedged(fn, waitMs) {
+  const a = fn();
+  let timer;
+  const late = new Promise((r) => (timer = setTimeout(() => r("late"), waitMs)));
+  const first = await Promise.race([a, late]);
+  clearTimeout(timer);
+  if (first !== "late") return first;
+  const notNull = (p) => p.then((v) => (v === null ? Promise.reject(new Error("null")) : v));
+  return Promise.any([notNull(a), notNull(fn())]).catch(() => null);
+}
+
+// 長い m4a（約40秒から）を声の切れ目で分けて base64 の並びにする。短い・ほかの形は null
+function splitLong(b64) {
+  if (b64.length < 100 * 1024) return null; // 約75KB＝20秒未満は見るまでもない
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const parts = splitM4a(bytes);
+    return parts && parts.map(toB64);
+  } catch (e) {
+    return null;
+  }
+}
+
+function toB64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
 }
 
 // base64 の WAV を音量補正して base64 に戻す（WAV以外はそのまま）

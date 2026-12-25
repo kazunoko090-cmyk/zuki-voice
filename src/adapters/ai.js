@@ -65,41 +65,92 @@ export async function polishWithWorkersAI(env, system, text) {
 }
 
 /**
+ * 長い録音は、声の切れ目で分けた物（parts）を並べて頼み、つなげて返す（2026-12-25）。
+ * 1かたまりでも聞き取れなければ、話した分が欠けないように、分けずに全部を頼み直す。
+ * @param {string[]|null} parts 分けた音声（base64）。短い録音は null
+ */
+export async function transcribeLong(env, audioBase64, parts, hint, parallel, check) {
+  if (env.AI && parts && parts.length > 1) {
+    // 同時に頼めるのは6本までなので、分けた数に合わせて1かたまりの本数を減らす
+    const k = Math.max(1, Math.min(2, Math.floor(6 / parts.length)));
+    const got = await Promise.all(parts.map((p) => transcribeWithWhisper(env, p, hint, k, check).catch(() => null)));
+    if (got.every((g) => g && g.text && g.engine !== "whisper-old")) {
+      return { text: got.map((g) => g.text).join(" "), engine: "whisper-split" };
+    }
+  }
+  return transcribeWithWhisper(env, audioBase64, hint, parallel, check);
+}
+
+/**
  * Workers AI の Whisper で文字起こしする。
  * @param {string} audioBase64 音声データ（base64）
  * @param {string} [hint] 個人辞書の単語ヒント（initial_promptで認識をその表記に寄せる）
  * @returns {Promise<string|null>} 文字起こしテキスト。失敗したら null
  */
-export async function transcribeWithWhisper(env, audioBase64, hint, parallel) {
-  if (!env.AI) return null;
-  // 同じ音声を turbo に2本（遅い週は毎週の見直しが自動で3本に）同時に頼み、先に返ってきた方を使う（2026-11-16）。
+export async function transcribeWithWhisper(env, audioBase64, hint, parallel, check) {
+  if (!env.AI) return { text: null, engine: "failed" };
+  // 同じ音声を turbo に2〜3本同時に頼み、先に返ってきた方を使う（2026-11-16）。
   // Workers AI は同じ音声でも 1秒〜5秒とムラがあり、遅い方に当たった時の待ちを減らすため。
   // 自動判定だと小声の日本語を英語と誤認することがあるので、日本語に固定する
-  const one = async () => {
+  // 2026-12-25：結果を check で確かめ（決まり文句だけ・ヒントの写し・繰り返しの暴走は外す）、
+  //   なかなか返らない時は途中で2本足し、全部だめならヒント無しでやり直す
+  const head = "以下は日本語の音声です。";
+  let loose = ""; // 確かめで外れた物（記録に残して、後で原因を見るため。入力はしない）
+  let answered = false; // turbo が（空でも）返事をしたか。故障と無音を分けるため
+  const run = async (prompt, extra) => {
     const d = await env.AI.run("@cf/openai/whisper-large-v3-turbo", {
       audio: audioBase64,
       language: "ja",
       vad_filter: true, // 無音部分を飛ばす（無音から「ご視聴ありがとうございました」を作るのを防ぐ）
-      initial_prompt: "以下は日本語の音声です。" + (hint ? hint : ""),
+      initial_prompt: prompt,
+      ...(extra || {}),
     });
-    const t = String((d && d.text) || "").trim();
-    if (!t) throw new Error("empty");
+    answered = true;
+    const raw = String((d && d.text) || "").trim();
+    const t = check ? check(raw, prompt) : raw;
+    if (!t) {
+      if (!loose && raw) loose = raw;
+      throw new Error("empty");
+    }
     return t;
   };
+  const many = (prompt, extra, k) => Promise.any(Array.from({ length: k }, () => run(prompt, extra)));
+  const ok = (t) => ({ t });
+  const ng = () => ({ t: null });
+
+  const n = Math.min(3, Math.max(1, Number(parallel) || 2));
+  const prompt = head + (hint || "");
+  const kb = (audioBase64.length * 0.75) / 1024;
+  const lateMs = 2500 + Math.round(kb * 8); // 50KB→約2.9秒・330KB→約5.1秒 たっても返らなければ足す
+  const first = many(prompt, null, n).then(ok, ng);
+  let timer;
+  const late = new Promise((r) => (timer = setTimeout(() => r("late"), lateMs)));
+  let got = await Promise.race([first, late]);
+  clearTimeout(timer);
+  if (got === "late") got = await Promise.any([first.then((x) => (x.t ? x : Promise.reject())), many(prompt, null, 2)]).then((x) => (typeof x === "string" ? { t: x } : x), ng);
+  if (got && got.t) return { text: got.t, engine: "whisper" };
+
+  // ヒントを外し、前の文に引っぱられない設定でやり直す（写し・暴走を避けるため）。
+  // 片方は「無音を飛ばす」も切る（小さい声まで無音として飛ばされた時に拾うため）
   try {
-    const n = Math.min(3, Math.max(1, Number(parallel) || 2));
-    return await Promise.any(Array.from({ length: n }, () => one()));
+    const retry = { condition_on_previous_text: false };
+    return { text: await Promise.any([run(head, retry), run(head, { ...retry, vad_filter: false })]), engine: "whisper-nohint" };
   } catch (e) {
-    /* 両方だめなら旧 whisper へ */
+    /* 次へ */
   }
-  try {
+  // 旧 whisper は、turbo が故障した時と、長く話したのに空の時（約20秒以上）だけ。
+  // 短い無音を渡すと、8〜10秒待った末に「Thank you.」のような言っていない文が入っていた
+  if (!answered || kb > 100) try {
     const bytes = base64ToBytes(audioBase64);
     const d = await env.AI.run("@cf/openai/whisper", { audio: [...bytes] });
-    const t = String((d && d.text) || "").trim();
-    return t || null;
+    const raw = String((d && d.text) || "").trim();
+    const t = check ? check(raw, "") : raw;
+    if (t) return { text: t, engine: "whisper-old" };
+    if (!loose && raw) loose = raw;
   } catch (e) {
-    return null;
+    /* 次へ */
   }
+  return { text: null, engine: "failed", raw: loose };
 }
 
 function base64ToBytes(b64) {

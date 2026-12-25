@@ -25,6 +25,7 @@ export function candidateSystemPrompt() {
     "ずくが1週間に話した記録（聞き取った文 → 入力された文）を読み、音声認識の誤変換（言った言葉と違う漢字・単語になった所）を見つけて、辞書に入れる形で返す。",
     "【見つけるもの】文の流れから、話し手が実際に言った言葉が別の表記になっていると分かる所。例：「これ制度どうですか」は精度を聞いているので 制度→精度。固有名詞・サービス名・カタカナ語の聞き間違いも入る。",
     "【見つけないもの】言い回し・語尾・句読点の好み、フィラー、文の意味が分からない所、確信の持てない所。迷うものは出さない。今の辞書にすでにあるものは出さない。",
+    "・辞書の「正」に載っている名前と、次の名前は、ずくが使う実在の道具・AIの名前なので、間違った言葉（w）として出さない：Jev（ジェブ。判定用のAI）・Muse・Grok・Codex・Astra・Claude・Opus・Sonnet・Haiku・Fable。知らない名前は、間違いと決めずに出さない（2026-12-10 に Jev を Claude Code に変える間違った語が入り、正しく言えた文まで変わった）。",
     "【入れ方の決まり】",
     "・間違った言葉（w）が普段まず使わない言葉なら ctx は空にする。",
     "・間違った言葉が実在して普通に使う言葉（制度・蒸気・A など）なら、必ず ctx（その言葉のすぐ後ろに続く言葉を | 区切り）を付け、誤変換が起きた場面だけで置き換わるようにする。ctx に「、」「。」「から」「って」は入れない。名前として使う言葉なら、後ろに付く助詞（に|の|で|と|が|を|へ|は）だけにする。",
@@ -74,13 +75,16 @@ export function parseCandidates(text, dict) {
   }
   if (!Array.isArray(arr)) return [];
   const have = new Set();
+  // 正しい名前として使っている言葉は、「間違い」として受け取らない
+  const names = new Set(["Jev", "Muse", "Grok", "Codex", "Astra", "Claude", "Opus", "Sonnet", "Haiku", "Fable"]);
+  for (const x of Array.isArray(dict) ? dict : []) if (x && x.r) names.add(x.r);
   for (const x of Array.isArray(dict) ? dict : []) {
     for (const w of splitWords(x && x.w)) have.add(w + "→" + x.r);
   }
   const out = [];
   for (const c of arr.slice(0, MAX_CANDIDATES)) {
     const r = String((c && c.r) || "").trim().slice(0, 40);
-    const ws = splitWords(c && c.w).filter((w) => w !== r && !have.has(w + "→" + r));
+    const ws = splitWords(c && c.w).filter((w) => w !== r && !names.has(w) && !have.has(w + "→" + r));
     const ctx = splitCtx(c && c.ctx);
     if (!r || !ws.length) continue;
     if (ctx.some((x) => /[、。]|から|って/.test(x))) continue; // 動詞まで巻き込む（スキル 2-A の決まり）
@@ -237,4 +241,76 @@ export function weeklyMessage(dateLabel, items, uses, tStats, pStats) {
   if (pStats) lines.push(`整え 真ん中${pStats.median}秒／最大${pStats.max}秒`);
   lines.push("戻す時は「言葉の直し 戻す 番号」");
   return `[info][title]🎙 Zuki Voice 言葉の直し ${dateLabel}[/title]${lines.join("\n")}[/info]`;
+}
+
+/** 辞書が上限に近づいたら片付ける目安（Mac の辞書の分を足しても 300 に届かないように） */
+export const DICT_UPKEEP = { startAt: 240, target: 210, minAgeDays: 28 };
+
+/**
+ * 自動の辞書の片付けの案を作る（2026-12-25）。
+ * 1) 同じ「正」で、後ろの言葉（ctx）が無い物は1つにまとめる（間違い方を「、」でつなぐ）
+ * 2) それでも startAt を超えたら、28日より前に入って、その間一度も間違い方が出てこない物を古い順に外す
+ * @param {Array<{id:number,r:string,w:string,ctx:string,added_at:string}>} rows 有効な自動の辞書
+ * @param {Array<{raw:string}>} entries 直近28日の記録
+ * @param {string} nowIso
+ * @returns {{ merge: Array<{keep:number, w:string, drop:number[]}>, retire: number[] }}
+ */
+export function planDictUpkeep(rows, entries, nowIso) {
+  const merge = [];
+  const dropped = new Set();
+  const byR = new Map();
+  for (const row of rows || []) {
+    if (row.ctx) continue;
+    if (!byR.has(row.r)) byR.set(row.r, []);
+    byR.get(row.r).push(row);
+  }
+  for (const list of byR.values()) {
+    // 1行に入る間違い方は80文字まで（整えに渡す時に切れるため）。入りきらない分は別の行のまま残す
+    let keep = null;
+    let ws = [];
+    let drop = [];
+    const flush = () => {
+      if (keep && drop.length) {
+        drop.forEach((id) => dropped.add(id));
+        merge.push({ keep: keep.id, w: ws.join("、"), drop });
+      }
+    };
+    for (const x of list) {
+      const add = String(x.w || "").split(/[、,]/).map((s) => s.trim()).filter(Boolean);
+      const next = [...new Set([...ws, ...add])];
+      if (keep && next.join("、").length <= 80) {
+        ws = next;
+        drop.push(x.id);
+      } else {
+        flush();
+        keep = x;
+        ws = [...new Set(add)];
+        drop = [];
+      }
+    }
+    flush();
+  }
+  // まとめた行は、まとめた後の間違い方と、いちばん新しい日付で見る（新しい・使っている間違い方を外さないため）
+  const byId = new Map((rows || []).map((x) => [x.id, x]));
+  const merged = new Map(merge.map((m) => [m.keep, m]));
+  const left = (rows || []).filter((x) => !dropped.has(x.id)).map((x) => {
+    const m = merged.get(x.id);
+    if (!m) return x;
+    const newest = [x.added_at, ...m.drop.map((id) => byId.get(id).added_at)].sort().pop();
+    return { ...x, w: m.w, added_at: newest };
+  });
+  const retire = [];
+  if (left.length > DICT_UPKEEP.startAt) {
+    const old = new Date(new Date(nowIso).getTime() - DICT_UPKEEP.minAgeDays * 24 * 3600 * 1000).toISOString();
+    const raws = (entries || []).map((e) => e.raw || "").join("\n");
+    const unused = left
+      .filter((x) => x.added_at < old)
+      .filter((x) => !String(x.w || "").split(/[、,]/).map((s) => s.trim()).filter(Boolean).some((w) => raws.includes(w)))
+      .sort((a, b) => (a.added_at < b.added_at ? -1 : 1));
+    for (const x of unused) {
+      if (left.length - retire.length <= DICT_UPKEEP.target) break;
+      retire.push(x.id);
+    }
+  }
+  return { merge, retire };
 }

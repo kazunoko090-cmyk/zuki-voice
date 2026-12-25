@@ -242,6 +242,10 @@ const WHISPER_PHANTOMS = [
   /[（(]?字幕(作成|制作|提供)?[:：][^。\n）)]*[）)]?/g,
 ];
 
+// 文の全部がこれだけの時は、無音から作られた物（日本語に固定しているのに英語の決まり文句だけが出る）。
+// 2026-12-25：直近4週間で「Thank you.」「You」「日本語」がそのまま入力された回が8回あった
+const WHOLE_PHANTOM = /^((thank you( very much)?|you|bye|pf+|日本語|(チャンネル登録|高評価)[^。]{0,12}お願い(いた)?します|ご(視聴|清聴)ありがとうございます)[.。!！\s]*)+$/i;
+
 /**
  * Whisper が無音から作った「ご視聴ありがとうございました」等を取り除く。
  * @param {string} text
@@ -250,7 +254,8 @@ const WHISPER_PHANTOMS = [
 export function stripWhisperPhantoms(text) {
   let t = String(text || "");
   for (const re of WHISPER_PHANTOMS) t = t.replace(re, "");
-  return t.replace(/\s{2,}/g, " ").replace(/^[、。\s]+/, "").trim();
+  t = t.replace(/\s{2,}/g, " ").replace(/^[、。\s]+/, "").trim();
+  return WHOLE_PHANTOM.test(t) ? "" : t;
 }
 
 /** 入力テキストの上限などの契約 */
@@ -260,3 +265,31 @@ export const LIMITS = {
   maxDictEntries: 300, // 個人辞書の最大登録数（Mac の辞書＋自動の辞書。2026-12-04 100件で新しい言葉が切れていたので300に）
   maxGain: 20, // 小声を持ち上げる最大倍率（雑音まで持ち上げすぎないように）
 };
+
+/**
+ * 文字起こし1本分の結果を確かめて整える（2026-12-25）。使えない時は "" を返し、別の1本・やり直しに回す。
+ * - 無音から作られる決まり文句（ご視聴ありがとうございました 等）を消す
+ * - ヒント（initial_prompt）をそのまま書き写しただけの物を外す
+ * - 同じ言い回しが8回以上続く「繰り返しの暴走」を外す
+ * @param {string} raw Whisper の text
+ * @param {string} prompt 渡した initial_prompt
+ */
+export function cleanTranscript(raw, prompt) {
+  let t = stripWhisperPhantoms(String(raw || "").replace(/以下は日本語の音声です。?/g, ""));
+  if (!t) return "";
+  const p = String(prompt || "").replace(/^以下は日本語の音声です。/, "");
+  // ヒントの言葉の並び（「、」でつないだ3語以上）がそのまま出てきたら、写しただけ
+  if (p) {
+    const words = p.split("、").filter(Boolean);
+    for (let i = 0; i + 3 <= words.length; i++) {
+      const run = words.slice(i, i + 3).join("、");
+      if (run.length >= 8 && t.includes(run)) return "";
+    }
+  }
+  // 同じ文（10〜80文字）が3回以上続いたら1回にする（長い録音の終わりで起きる暴走。2026-12-25）
+  t = t.replace(/(.{10,80}?)(?:\s*\1){2,}/gs, "$1");
+  // 2〜20文字の同じ言い回しが8回以上続いたら暴走（「1000000000円」のような数字や「ーーー」は別）
+  const loop = t.match(/(.{2,20}?)\1{7,}/s);
+  if (loop && !/^\d+$/.test(loop[1]) && new Set(loop[1]).size > 1) return "";
+  return t;
+}
