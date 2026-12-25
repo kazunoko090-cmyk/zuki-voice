@@ -13,6 +13,7 @@ import {
   stripWhisperPhantoms,
   applyContextDict,
   cleanTranscript,
+  pickAfterRetry,
   LIMITS,
 } from "./core/cleanup.js";
 import {
@@ -140,7 +141,7 @@ async function apiTranscribe(env, body, keep, settingsP, tStart) {
   const hint = body && body.debug && typeof body.hint === "string" ? body.hint : dictToHint(body && body.dict);
   const t0 = Date.now();
   const parts = body.debug && body.nosplit ? null : splitLong(audio);
-  const r = await transcribeLong(env, louder(audio), parts, hint, body.debug && body.parallel ? body.parallel : settings.whisper_parallel, cleanTranscript);
+  const r = await transcribeLong(env, louder(audio), parts, hint, body.debug && body.parallel ? body.parallel : settings.whisper_parallel, cleanTranscript, pickAfterRetry);
   const text = r.text ? stripWhisperPhantoms(r.text) : "";
   const engine = text ? r.engine : "failed";
   keep({ kind: "t", ms: Date.now() - t0, bytes: Math.round((audio.length * 3) / 4), engine, raw: engine === "whisper" || engine === "whisper-split" ? null : String(r.raw || r.text || "").slice(0, 4000) || null });

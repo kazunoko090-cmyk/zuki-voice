@@ -69,16 +69,16 @@ export async function polishWithWorkersAI(env, system, text) {
  * 1かたまりでも聞き取れなければ、話した分が欠けないように、分けずに全部を頼み直す。
  * @param {string[]|null} parts 分けた音声（base64）。短い録音は null
  */
-export async function transcribeLong(env, audioBase64, parts, hint, parallel, check) {
+export async function transcribeLong(env, audioBase64, parts, hint, parallel, check, pick) {
   if (env.AI && parts && parts.length > 1) {
     // 同時に頼めるのは6本までなので、分けた数に合わせて1かたまりの本数を減らす
     const k = Math.max(1, Math.min(2, Math.floor(6 / parts.length)));
-    const got = await Promise.all(parts.map((p) => transcribeWithWhisper(env, p, hint, k, check).catch(() => null)));
+    const got = await Promise.all(parts.map((p) => transcribeWithWhisper(env, p, hint, k, check, pick).catch(() => null)));
     if (got.every((g) => g && g.text && g.engine !== "whisper-old")) {
       return { text: got.map((g) => g.text).join(" "), engine: "whisper-split" };
     }
   }
-  return transcribeWithWhisper(env, audioBase64, hint, parallel, check);
+  return transcribeWithWhisper(env, audioBase64, hint, parallel, check, pick);
 }
 
 /**
@@ -87,7 +87,7 @@ export async function transcribeLong(env, audioBase64, parts, hint, parallel, ch
  * @param {string} [hint] 個人辞書の単語ヒント（initial_promptで認識をその表記に寄せる）
  * @returns {Promise<string|null>} 文字起こしテキスト。失敗したら null
  */
-export async function transcribeWithWhisper(env, audioBase64, hint, parallel, check) {
+export async function transcribeWithWhisper(env, audioBase64, hint, parallel, check, pick) {
   if (!env.AI) return { text: null, engine: "failed" };
   // 同じ音声を turbo に2〜3本同時に頼み、先に返ってきた方を使う（2026-11-16）。
   // Workers AI は同じ音声でも 1秒〜5秒とムラがあり、遅い方に当たった時の待ちを減らすため。
@@ -134,7 +134,9 @@ export async function transcribeWithWhisper(env, audioBase64, hint, parallel, ch
   // 片方は「無音を飛ばす」も切る（小さい声まで無音として飛ばされた時に拾うため）
   try {
     const retry = { condition_on_previous_text: false };
-    return { text: await Promise.any([run(head, retry), run(head, { ...retry, vad_filter: false })]), engine: "whisper-nohint" };
+    const before = loose;
+    const plain = await Promise.any([run(head, retry), run(head, { ...retry, vad_filter: false })]);
+    return { text: pick && before ? pick(before, plain, prompt) : plain, engine: "whisper-nohint", raw: before };
   } catch (e) {
     /* 次へ */
   }

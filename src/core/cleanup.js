@@ -267,9 +267,41 @@ export const LIMITS = {
 };
 
 /**
+ * ヒント（言葉を「、」で並べた物）の中で隣り合う2語以上が、同じ並びのまま文に出ていれば、その部分を返す。無ければ ""。
+ * 1語目は頭が欠けていてもよい（「Yahoo!オークション」→「オークション」）。
+ * 2026-12-25 23:55 に「オークション、仕入れ元、」が、言っていないのに文の頭に付いた見込みの回があった。
+ */
+export function hintEcho(text, prompt) {
+  const t = String(text || "");
+  const words = String(prompt || "").replace(/^以下は日本語の音声です。/, "").split("、").filter(Boolean);
+  for (let i = 0; i + 1 < words.length; i++) {
+    const at = t.indexOf("、" + words[i + 1]);
+    if (at < 0) continue;
+    // 1語目：文の中で「、」の前に、words[i] の全部か、後ろ3文字以上がある
+    let n = 0;
+    while (n < words[i].length && at - n > 0 && t[at - 1 - n] === words[i][words[i].length - 1 - n]) n++;
+    if (n < words[i].length && n < 3) continue;
+    let run = t.slice(at - n, at) + "、" + words[i + 1];
+    for (let k = i + 2; k < words.length && t.startsWith(run + "、" + words[k], at - n); k++) run += "、" + words[k];
+    if (run.length >= 8) return run;
+  }
+  return "";
+}
+
+/**
+ * ヒントの並びが出た時に、ヒント無しで聞き直した文（plain）と比べて、どちらを使うか決める。
+ * 本当に言っていれば、聞き直しても長さはほぼ同じ。漏れた物なら、その分だけ短くなる。
+ */
+export function pickAfterRetry(hinted, plain, prompt) {
+  const run = hintEcho(hinted, prompt);
+  if (!run) return plain;
+  return plain.length >= hinted.length - run.length / 2 ? hinted : plain;
+}
+
+/**
  * 文字起こし1本分の結果を確かめて整える（2026-12-25）。使えない時は "" を返し、別の1本・やり直しに回す。
  * - 無音から作られる決まり文句（ご視聴ありがとうございました 等）を消す
- * - ヒント（initial_prompt）をそのまま書き写しただけの物を外す
+ * - ヒント（initial_prompt）の並びが2語以上そのまま出た物は、ヒント無しで聞き直して確かめる（hintEcho）
  * - 同じ言い回しが8回以上続く「繰り返しの暴走」を外す
  * @param {string} raw Whisper の text
  * @param {string} prompt 渡した initial_prompt
@@ -277,15 +309,7 @@ export const LIMITS = {
 export function cleanTranscript(raw, prompt) {
   let t = stripWhisperPhantoms(String(raw || "").replace(/以下は日本語の音声です。?/g, ""));
   if (!t) return "";
-  const p = String(prompt || "").replace(/^以下は日本語の音声です。/, "");
-  // ヒントの言葉の並び（「、」でつないだ3語以上）がそのまま出てきたら、写しただけ
-  if (p) {
-    const words = p.split("、").filter(Boolean);
-    for (let i = 0; i + 3 <= words.length; i++) {
-      const run = words.slice(i, i + 3).join("、");
-      if (run.length >= 8 && t.includes(run)) return "";
-    }
-  }
+  if (hintEcho(t, prompt)) return "";
   // 同じ文（10〜80文字）が3回以上続いたら1回にする（長い録音の終わりで起きる暴走。2026-12-25）
   t = t.replace(/(.{10,80}?)(?:\s*\1){2,}/gs, "$1");
   // 2〜20文字の同じ言い回しが8回以上続いたら暴走（「1000000000円」のような数字や「ーーー」は別）
