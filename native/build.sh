@@ -57,14 +57,12 @@ if [ "$MODE" = "--test" ]; then
   plutil -replace CFBundleName -string "$NAME" "$P"
   plutil -replace NSAppTransportSecurity -json '{"NSAllowsLocalNetworking":true,"NSAllowsArbitraryLoads":true}' "$P"
 fi
-# 署名：この Mac だけの自分用の証明書（2026-12-25 ずく OK）。組み直しても「同じアプリ」に見えるので、許可が外れない。
-# 無い時は ad-hoc（組むたびに許可の入れ直しが要る）
-KC="$HOME/Library/Keychains/zukivoice-sign.keychain-db"
-KP="$HOME/Library/Application Support/ZukiVoice/sign/keychain-pass"
-if [ -f "$KC" ] && [ -f "$KP" ]; then
-  security unlock-keychain -p "$(cat "$KP")" "$KC"
-  ID="$(security find-identity -p codesigning "$KC" | grep -oE '[0-9A-F]{40}' | head -1)"
-  codesign --force --sign "$ID" --keychain "$KC" --timestamp=none --identifier "$BID" \
+# 署名：この Mac だけの自分用の証明書「Zuki Voice Local Signing」（ログインのキーチェーン。2026-12-25 ずく OK）。
+# 組み直しても「同じアプリ」に見えるので、許可が外れない。無い時は ad-hoc（組むたびに許可の入れ直しが要る）。
+# Mac のパスワードを聞かれたら、ずくが入れて「常に許可」を押す
+ID="$(security find-identity -p codesigning "$HOME/Library/Keychains/login.keychain-db" | grep '"Zuki Voice Local Signing"' | grep -oE '[0-9A-F]{40}' | head -1 || true)"
+if [ -n "$ID" ]; then
+  codesign --force --sign "$ID" --timestamp=none --identifier "$BID" \
     -r="designated => identifier \"$BID\" and certificate leaf = H\"$ID\"" "$APP"
 else
   echo "自分用の証明書が無いので ad-hoc で署名します（入れ替えたら許可の入れ直しが要ります）"
