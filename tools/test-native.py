@@ -115,7 +115,7 @@ def t_stall():
     check("整えの返事が来ない→5秒で送り直す", bool(w and w < 8), f"合わせて{w}秒で入力")
 def t_stall_long():
     reset(); launch(); mode["stall_t"] = 1; record(4.5); w = wait(pasted, 25); k = [x[1] for x in seen if x[0] == "t"]
-    check("返事が来ない（30秒より長い録音）→10秒で送り直す", bool(w and len(k) == 2 and 9.5 < k[1] - k[0] < 11), f"{round(k[1]-k[0],1)}秒後に送り直し・{w}秒で入力")
+    check("返事が来ない（30秒より長い録音）→10秒で送り直す", bool(w and len(k) == 2 and 9.5 < k[1] - k[0] < 11), f"{[round(b-a,1) for a,b in zip(k,k[1:])]}秒後に送り直し・{w}秒で入力")
 def t_codes():
     reset(); launch(); mode["code_t"] = 502; record(); wait(lambda: files("unsent"), 8); n = sum(x[0] == "t" for x in seen)
     check("声があるのに聞き取れなかった→録音を残す", len(files("unsent")) == 1 and n == 2, f"{n}回送った")

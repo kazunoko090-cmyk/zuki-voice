@@ -4,8 +4,6 @@
 #   ./native/build.sh --test     試し用を組む（native/.build/ZVTest.app。送り先・置き場所・貼り付けが別）
 #   ./native/build.sh --install  組んである native/.build/Zuki Voice.app を /Applications に入れる
 #                                （入れた後、許可の入れ直しが要る。先にずくの OK をもらう）
-# 署名は ad-hoc。作り直すと macOS からは別アプリに見えるので、マイクとアクセシビリティの
-# 許可をやり直す必要がある（アクセシビリティは一覧の古い Zuki Voice を − で消してから ＋ で入れ直す）。
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -59,5 +57,18 @@ if [ "$MODE" = "--test" ]; then
   plutil -replace CFBundleName -string "$NAME" "$P"
   plutil -replace NSAppTransportSecurity -json '{"NSAllowsLocalNetworking":true,"NSAllowsArbitraryLoads":true}' "$P"
 fi
-codesign --force --sign - --identifier "$BID" "$APP"
+# 署名：この Mac だけの自分用の証明書（2026-12-25 ずく OK）。組み直しても「同じアプリ」に見えるので、許可が外れない。
+# 無い時は ad-hoc（組むたびに許可の入れ直しが要る）
+KC="$HOME/Library/Keychains/zukivoice-sign.keychain-db"
+KP="$HOME/Library/Application Support/ZukiVoice/sign/keychain-pass"
+if [ -f "$KC" ] && [ -f "$KP" ]; then
+  security unlock-keychain -p "$(cat "$KP")" "$KC"
+  ID="$(security find-identity -p codesigning "$KC" | grep -oE '[0-9A-F]{40}' | head -1)"
+  codesign --force --sign "$ID" --keychain "$KC" --timestamp=none --identifier "$BID" \
+    -r="designated => identifier \"$BID\" and certificate leaf = H\"$ID\"" "$APP"
+else
+  echo "自分用の証明書が無いので ad-hoc で署名します（入れ替えたら許可の入れ直しが要ります）"
+  codesign --force --sign - --identifier "$BID" "$APP"
+fi
+codesign --verify --strict "$APP"
 echo "組みました: $APP"

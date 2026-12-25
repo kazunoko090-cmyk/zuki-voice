@@ -270,7 +270,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var okBtn: CircleButton!
     var xBtn: CircleButton!
 
-    var state: State = .idle
+    var state: State = .idle {
+        didSet { // 使っている間は、Mac の省エネ（App Nap）で3秒・5秒の見張りが遅れないようにする
+            if state == .idle { if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil } }
+            else if activity == nil { activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "録音と入力") }
+        }
+    }
+    var activity: NSObjectProtocol?
     var recorder: Recorder?
     var autoStop: Timer?
     // 録音の準備と片付けは、アプリの中心の流れ（画面・fn の合図）から外した所でやる。
@@ -367,8 +373,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let vf = screen?.visibleFrame {
             panel.setFrameOrigin(NSPoint(x: vf.maxX - W - 18, y: vf.minY + 18))
         }
+        #if !TESTING // 試し用は画面に出さない（2026-12-25 試しのピルが出て、ずくに「バグってる」と見えたため）
         panel.alphaValue = 1
         panel.orderFrontRegardless()
+        #endif
     }
 
     func hidePanel(after delay: TimeInterval = 0) {
@@ -551,6 +559,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
+        #if TESTING
+        item.isVisible = false
+        #endif
         item.button?.image = NSImage(systemSymbolName: "waveform.badge.exclamationmark", accessibilityDescription: "送れなかった録音")
             ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: "送れなかった録音")
         item.button?.imagePosition = .imageLeading
