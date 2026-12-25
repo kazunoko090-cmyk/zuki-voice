@@ -23,7 +23,7 @@ SDK="/Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk"
 
 swiftc -O -swift-version 5 -target arm64-apple-macosx13.0 -sdk "$SDK" \
   -Xcc -ivfsoverlay -Xcc "$BUILD/vfs.yaml" -vfsoverlay "$BUILD/vfs.yaml" \
-  -o "$BUILD/ZukiVoice" main.swift \
+  -o "$BUILD/ZukiVoice" main.swift compress.swift \
   -framework AppKit -framework AVFoundation -framework CoreAudio -framework AudioToolbox -framework ServiceManagement
 
 pkill -x ZukiVoice 2>/dev/null || true

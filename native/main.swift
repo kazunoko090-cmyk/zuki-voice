@@ -421,11 +421,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         zlog("録音サイズ \(data.count) bytes（約\(data.count / 32000)秒）")
         guard data.count > 8000 else { return nil } // 約0.25秒未満は無音扱い
         let dict = loadDict()
-        guard let t = await post("/api/transcribe", ["audio": data.base64EncodedString(), "dict": dict]),
+        // 音量をそろえて AAC に圧縮してから送る（送る量が約1/7になり待ち時間が約半分）。失敗したら WAV のまま
+        var upload = data
+        if let m4a = compressForUpload(url), let d = try? Data(contentsOf: m4a), d.count > 0 {
+            upload = d
+            try? FileManager.default.removeItem(at: m4a)
+        }
+        zlog("送信 \(upload.count / 1024)KB（\(upload.count == data.count ? "WAVのまま" : "圧縮")）")
+        let t0 = Date()
+        guard let t = await post("/api/transcribe", ["audio": upload.base64EncodedString(), "dict": dict]),
               (t["ok"] as? Bool) == true,
               let raw = (t["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
         else { zlog("文字起こし失敗"); return nil }
-        zlog("文字起こし: \(raw.prefix(40))")
+        zlog("文字起こし（\(String(format: "%.1f", Date().timeIntervalSince(t0)))秒）: \(raw.prefix(40))")
         if let p = await post("/api/polish", ["text": raw, "style": "clean", "dict": dict]),
            (p["ok"] as? Bool) == true, let out = p["text"] as? String, !out.isEmpty {
             return out
